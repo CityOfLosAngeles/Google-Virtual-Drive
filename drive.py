@@ -2,12 +2,18 @@ import polyline
 import requests
 import os
 import csv
+import time
+from datetime import datetime
 from google.maps import routing_v2
 import json
 from transformers import pipeline
 from helper import *
-from paddleocr import PaddleOCR
-
+try:
+    from paddleocr import PaddleOCR
+except ImportError:          # OCR packages are not needed for drive_gopro
+    PaddleOCR = None
+from geo import update_heading
+from ultralytics import YOLO
 ocrSigns = ["Tow Away Signs Letters", "Hourly Parking Sign"]
 
 
@@ -30,7 +36,7 @@ def csv_drive(filename, API_KEY, fov = 90, pitchAngle=0, datafile = None, ocr_ca
     i=1
 
     #load Depth Anything v2 Model
-    depthModel = pipeline(task="depth-estimation", model="depth-anything/Depth-Anything-V2-Small-hf")
+    depthModel = pipeline(task="depth-estimation", model="depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf")
 
     #load paddleOCR model
     ocrModel = PaddleOCR(
@@ -47,6 +53,8 @@ def csv_drive(filename, API_KEY, fov = 90, pitchAngle=0, datafile = None, ocr_ca
             response.raise_for_status()
             details = json.loads(response.content)
             locationStr = f"{details["location"]["lat"]},{details["location"]["lng"]}"
+            log = details["location"]["lng"]
+            lat = details["location"]["lat"]
         except Exception as e:
             print(e)        
 
@@ -63,19 +71,19 @@ def csv_drive(filename, API_KEY, fov = 90, pitchAngle=0, datafile = None, ocr_ca
                     if(datafile != None):   
                         for sign, conf, shape in found:
                             strippedurl = f"https://maps.googleapis.com/maps/api/streetview?size={imageSize}&location={locationStr}&fov={fov}&pitch={pitchAngle}&key=#####&heading={fov*headingMult}&scale=2&radius=10&source=outdoor"
-                            depth, newHeading = get_detection_depth_and_heading(depthModel, imagePath, shape, fov*headingMult, fov)
-                            lat, lon = adjustCoords(lat, log, newHeading, depth)
+                            depth, newBearing = get_detection_depth_and_heading(depthModel, imagePath, shape, fov*headingMult, fov)
+                            sign_lat, sign_lon = adjustCoords(lat, log, newBearing, depth)
                             if sign in ocrSigns:
                                 sign = ocr(shape, sign, f"images/raw/streetview_frame_{i}_heading_{fov*headingMult}.jpg",
                                         f"images/temp/cropped/crop_frame_{i}_heading_{fov*headingMult}_sign_{sign}.jpg", ocrModel, ocr_candidate_signs)
-                            addToGISFormatTable(datafile, sign, lat, lon, newHeading)
+                            addToGISFormatTable(datafile, sign, sign_lat, sign_lon, newBearing)
             except Exception as e:
                 print(e)
         i+=1
 
 
 
-
+# google street view 
 def drive_route(origin, destination, API_KEY, minStep = 20, fov = 90, pitchAngle = 10, datafile = None, ocr_candidate_signs = []):
 
     if(datafile != None):
@@ -114,7 +122,7 @@ def drive_route(origin, destination, API_KEY, minStep = 20, fov = 90, pitchAngle
     route_points = trim_points_by_distance(route_points, minStep)
 
     #load Depth Anything v2 Model
-    depthModel = pipeline(task="depth-estimation", model="depth-anything/Depth-Anything-V2-Small-hf")
+    depthModel = pipeline(task="depth-estimation", model="depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf")
 
     #load paddleOCR model
     ocrModel = PaddleOCR(
@@ -124,8 +132,8 @@ def drive_route(origin, destination, API_KEY, minStep = 20, fov = 90, pitchAngle
 
 
     #get pictures from the longitude latitude points using streetview api and save them
-    for (log, lat) in route_points:
-        locationStr = f"{log},{lat}"
+    for (lat, log) in route_points:
+        locationStr = f"{lat},{log}"
         url = f"https://maps.googleapis.com/maps/api/streetview/metadata?location={locationStr}&key={API_KEY}"
         try:
             response = requests.get(url, stream=True)
@@ -152,12 +160,12 @@ def drive_route(origin, destination, API_KEY, minStep = 20, fov = 90, pitchAngle
                     if(datafile != None):   
                         for sign, conf, shape in found:
                             strippedurl = f"https://maps.googleapis.com/maps/api/streetview?size={imageSize}&location={locationStr}&fov={fov}&pitch={pitchAngle}&key=#####&heading={fov*headingMult}&scale=2&radius=10"
-                            depth, newHeading = get_detection_depth_and_heading(depthModel, imagePath, shape, fov*headingMult, fov)
-                            lat, lon = adjustCoords(lat, log, newHeading, depth)
+                            depth, newBearing = get_detection_depth_and_heading(depthModel, imagePath, shape, fov*headingMult, fov)
+                            sign_lat, sign_lon = adjustCoords(lat, log, newBearing, depth)
                             if sign in ocrSigns:
                                 sign = ocr(shape, sign, f"images/raw/streetview_frame_{i}_heading_{fov*headingMult}.jpg",
                                         f"images/temp/cropped/crop_frame_{i}_heading_{fov*headingMult}_sign_{sign}.jpg", ocrModel, ocr_candidate_signs)
-                            addToGISFormatTable(datafile, sign, lat, lon, newHeading)
+                            addToGISFormatTable(datafile, sign, sign_lat, sign_lon, newBearing)
             except Exception as e:
                 print(e)
         i+=1
@@ -165,51 +173,96 @@ def drive_route(origin, destination, API_KEY, minStep = 20, fov = 90, pitchAngle
 
 
 
-
-def drive_gopro(input_mp4, interval, datafile, ocr_candidate_signs = []):
-    #prepare images folder
-    print("Preparing Directories")
-    outputFolder = "images/raw"
-    croppedImageFolder = "images/temp/cropped"
+# physical drive with a GoPro camera
+def drive_gopro(input_mp4, interval, datafile, ocr_candidate_signs = [], run_dir = None, models_dir = "models", imgsz = None):    
+    if run_dir is None:     # safety net if someone calls this without a run folder
+        run_dir = os.path.join("runs", datetime.now().strftime("%Y-%m-%d_%H%M%S"))
+    outputFolder = os.path.join(run_dir, "frames")
+    croppedImageFolder = os.path.join(run_dir, "crops")
+    detectionsFolder = os.path.join(run_dir, "detections")
+    debug_path = os.path.join(run_dir, "debug_detections.csv")
     os.makedirs(outputFolder, exist_ok = True)
     os.makedirs(croppedImageFolder, exist_ok=True)
+    os.makedirs(detectionsFolder, exist_ok=True)
+
+    run_start = time.perf_counter()    # TIMING: stopwatch for the whole run
 
     #load Depth Anything v2 Model
     print("Loading Depth and OCR Models")
-    depthModel = pipeline(task="depth-estimation", model="depth-anything/Depth-Anything-V2-Small-hf")
-    #load paddleOCR model
-    ocrModel = PaddleOCR(
-        use_doc_orientation_classify=False,
-        use_doc_unwarping=False,
-        use_textline_orientation=False)
+    depthModel = pipeline(task="depth-estimation", model="depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf")
+    
+    
+    print("Loading YOLO models")
+    yolo_models = {name: YOLO(os.path.join(models_dir, name))
+                for name in find_model_files(models_dir)}
+    print(f"Loaded {len(yolo_models)} models: {list(yolo_models)}")
+    
+    setup_s = time.perf_counter() - run_start    # TIMING: setup = everything since run_start
+    print(f"TIMING setup (load all models): {setup_s:.1f} s")    # TIMING
     
     print("Creating Frames from GoPro Footage")
+    t_frames = time.perf_counter()    # TIMING
     frames = GoProFrames(input_mp4, outputFolder, interval)
-    #set initial heading from location 1 to 2
-    heading = calculate_bearing(float(frames[0][1]), float(frames[0][2]), float(frames[1][1]), float(frames[1][2]))
-    previousLocation = ()
-    firstFrame = True
+    cut_s = time.perf_counter() - t_frames    # TIMING
+    print(f"TIMING cutting {len(frames)} frames + GPS pairing: {cut_s:.1f} s")    # TIMING
+
 
     print("Analyzing Frames")
     print(f"OCR signs are: {ocr_candidate_signs}")
-    for (framesrc, lat, log, fov) in frames:
-        fov= float(fov)
-        lat = float(lat)
-        log = float(log)
-        #if not the first picture reset bearing using previous and current location
-        if not firstFrame:
-            heading = calculate_bearing(previousLocation[0], previousLocation[1], lat, log)
-        #Sign Detection starts here, may need to fix pathing name
-        for model in os.listdir(os.path.join(os.getcwd(), "models")):
-            found = detect_and_store(framesrc, f"models/{model}")
-            if(datafile != None):   
-                for sign, conf, shape in found:
-                    depth, newHeading = get_detection_depth_and_heading(depthModel, framesrc, shape, heading, fov)
-                    lat, lon = adjustCoords(lat, log, newHeading, depth)
-                    print(f"Adding {sign} at ({lat}, {lon}) to {datafile} table!")
-                    if sign in ocrSigns:
-                        sign = ocr(shape, sign, framesrc,
-                                f"images/temp/cropped/crop_{framesrc}", ocrModel, ocr_candidate_signs)
-                    print(f"The new sign after OCR is {sign}!")
-                    addToGISFormatTable(datafile, sign, lat, lon, newHeading)
-        previousLocation = (lat, log)
+    frame_log = []    # TIMING: one entry per frame: (total, detect, depth, ocr)
+    for (framesrc, lat, log, fov, heading) in frames:
+        frame_start = time.perf_counter()    # TIMING
+        detect_s = 0.0    # TIMING: running totals for THIS frame
+        depth_s = 0.0
+        ocr_s = 0.0
+        fov = float(fov)
+        located = lat is not None          # False = no trusted GPS for this frame
+        if located:
+            lat = float(lat)
+            log = float(log)
+        
+        depth = None    # computed on first detection, so frames with no signs skip the depth model
+
+        for model_name, yolo in yolo_models.items():
+            t = time.perf_counter()    # TIMING
+            found = detect_and_store(framesrc, yolo, save_dir=detectionsFolder, imgsz=imgsz, min_conf=0.25)
+            detect_s += time.perf_counter() - t    # TIMING
+            if datafile is not None:
+                for box_i, (sign, conf, shape) in enumerate(found):
+                    if located:
+                        if depth is None:
+                            t = time.perf_counter()    # TIMING
+                            depth = estimate_depth(depthModel, framesrc)
+                            depth_s += time.perf_counter() - t    # TIMING
+                        box_depth, newBearing = get_box_depth_and_bearing(depth, shape, heading, fov)
+                        sign_lat, sign_lon = adjustCoords(lat, log, newBearing, box_depth)
+                        print(f"Adding {sign} at ({sign_lat}, {sign_lon}) to {datafile} table!")
+                    else:
+                        # no trusted GPS: we can't place this sign, so skip depth, bearing and coordinates
+                        box_depth = newBearing = sign_lat = sign_lon = None
+                        print(f"Adding {sign} with UNKNOWN location to {datafile} table!")
+                    #debug: check the label before we pass off to OCR
+                    add_debug_row(debug_path, os.path.basename(framesrc), model_name,
+                        sign, conf, shape, box_depth, newBearing, sign_lat, sign_lon,
+                        heading=heading if located else None)
+                    if conf >= 0.4:      # only confident boxes go in the official table
+                        addToGISFormatTable(datafile, sign, sign_lat, sign_lon, newBearing)
+     
+        total_s = time.perf_counter() - frame_start    # TIMING
+        frame_log.append((total_s, detect_s, depth_s, ocr_s))    # TIMING
+        print(f"TIMING frame {os.path.basename(framesrc)}: total {total_s:.1f} s | "
+              f"detect {detect_s:.1f} | depth {depth_s:.1f} | ocr {ocr_s:.1f}")    # TIMING
+    # TIMING: summary at the end of the run
+    if frame_log:
+        n = len(frame_log)
+        avg = lambda i: sum(x[i] for x in frame_log) / n
+        print("=" * 50)
+        print(f"TIMING SUMMARY ({n} frames, {len(yolo_models)} YOLO models)")
+        print(f"  setup (once per run):   {setup_s:.1f} s")
+        print(f"  cutting frames:         {cut_s:.1f} s")
+        print(f"  avg per frame, total:   {avg(0):.2f} s")
+        print(f"  avg per frame, detect:  {avg(1):.2f} s")
+        print(f"  avg per frame, depth:   {avg(2):.2f} s  (only frames with a detection)")
+        print(f"  avg per frame, ocr:     {avg(3):.2f} s")
+        print(f"  slowest frame:          {max(x[0] for x in frame_log):.1f} s")
+        print(f"  whole run:              {time.perf_counter() - run_start:.1f} s")
